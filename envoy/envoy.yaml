@@ -1,0 +1,186 @@
+###############################################################################
+# Envoy Proxy Configuration — x-journey-id Header Propagation
+#
+# This configuration ensures that:
+#   1. The x-journey-id header is detected on incoming requests.
+#   2. The header is forwarded to the upstream service (Envoy does this by
+#      default for non-hop-by-hop headers).
+#   3. The same header is injected into the response back to the client
+#      using a Lua filter.
+#   4. Works for both external (gateway) and internal (service-to-service)
+#      traffic because every sidecar runs the same config.
+###############################################################################
+
+static_resources:
+  listeners:
+    ###########################################################################
+    # Ingress listener — receives traffic destined for THIS service
+    ###########################################################################
+    - name: ingress_listener
+      address:
+        socket_address:
+          address: 0.0.0.0
+          port_value: 8080          # port exposed by the K8s Service
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                codec_type: AUTO
+
+                # ── Access log (stdout — collected by K8s logging) ──
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          timestamp: "%START_TIME%"
+                          method: "%REQ(:METHOD)%"
+                          path: "%REQ(:PATH)%"
+                          response_code: "%RESPONSE_CODE%"
+                          journey_id: "%REQ(x-journey-id)%"
+                          upstream_host: "%UPSTREAM_HOST%"
+
+                # ── HTTP filters ─────────────────────────────────────
+                http_filters:
+                  # 1) Lua filter — copies x-journey-id from the request
+                  #    into the response so the caller always gets it back.
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+                          -- Store the journey id during the request phase
+                          function envoy_on_request(request_handle)
+                            local journey_id = request_handle:headers():get("x-journey-id")
+                            if journey_id then
+                              request_handle:streamInfo():dynamicMetadata():set(
+                                "envoy.filters.http.lua", "journey_id", journey_id
+                              )
+                            end
+                          end
+
+                          -- Inject the journey id into the response phase
+                          function envoy_on_response(response_handle)
+                            local meta = response_handle:streamInfo():dynamicMetadata():get(
+                              "envoy.filters.http.lua"
+                            )
+                            if meta and meta["journey_id"] then
+                              response_handle:headers():add("x-journey-id", meta["journey_id"])
+                            end
+                          end
+
+                  # 2) Router — must be the last filter
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+                # ── Route configuration ──────────────────────────────
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: local_service
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: local_app
+                          # Request headers to add/override (optional —
+                          # useful if you want to guarantee the header
+                          # exists even when the caller omits it).
+                          # Uncomment the block below to generate a
+                          # default journey-id when none is provided:
+                          #
+                          # request_headers_to_add:
+                          #   - header:
+                          #       key: "x-journey-id"
+                          #       value: "%REQ(x-request-id)%"
+                          #     append_action: APPEND_IF_EXISTS_OR_ADD
+
+    ###########################################################################
+    # Egress listener — intercepts outbound calls from THIS service to others
+    ###########################################################################
+    - name: egress_listener
+      address:
+        socket_address:
+          address: 127.0.0.1
+          port_value: 9001          # app connects here to reach other services
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: egress_http
+                codec_type: AUTO
+
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          timestamp: "%START_TIME%"
+                          direction: "egress"
+                          method: "%REQ(:METHOD)%"
+                          path: "%REQ(:PATH)%"
+                          journey_id: "%REQ(x-journey-id)%"
+                          upstream_host: "%UPSTREAM_HOST%"
+
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+                route_config:
+                  name: egress_route
+                  virtual_hosts:
+                    - name: upstream_services
+                      domains: ["*"]
+                      routes:
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: upstream_service
+
+  ##############################################################################
+  # Clusters
+  ##############################################################################
+  clusters:
+    # The local application container (runs on localhost inside the same Pod)
+    - name: local_app
+      type: STATIC
+      connect_timeout: 1s
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: local_app
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: 127.0.0.1
+                      port_value: 3000    # the app's actual port
+
+    # An upstream service reachable via K8s DNS
+    - name: upstream_service
+      type: STRICT_DNS
+      connect_timeout: 1s
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: upstream_service
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: upstream-svc.default.svc.cluster.local
+                      port_value: 8080
+
+admin:
+  address:
+    socket_address:
+      address: 127.0.0.1
+      port_value: 9901

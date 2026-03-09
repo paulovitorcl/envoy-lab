@@ -1,0 +1,25 @@
+###############################################################################
+# docker-compose.yaml — Local testing of x-journey-id propagation
+#
+# Usage:
+#   docker compose up -d
+#   ./scripts/validate-header.sh http://localhost:8080
+#   docker compose down
+###############################################################################
+services:
+  envoy:
+    image: envoyproxy/envoy:v1.31-latest
+    ports:
+      - "8080:8080"
+      - "9901:9901"          # admin interface
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--service-cluster", "local-test"]
+    depends_on:
+      - app
+    network_mode: "host"
+
+  app:
+    image: hashicorp/http-echo:0.2.3
+    command: ["-listen=:3000", '-text={"service":"my-service","status":"ok"}']
+    network_mode: "host"
