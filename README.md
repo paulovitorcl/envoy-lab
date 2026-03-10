@@ -97,21 +97,117 @@ The script runs 4 tests:
 docker compose down
 ```
 
-## Deploying to Kubernetes
+## Deploying to Kubernetes (step by step)
 
-### 1. Create the ConfigMap from the Envoy config
+### 1. Create a local Kubernetes cluster
+
+You need a running K8s cluster. Pick one of the options below (all require Docker running):
+
+#### Option A: kind (recommended — lightweight, runs K8s inside Docker)
+
+```bash
+brew install kind
+kind create cluster --name envoy-lab
+```
+
+#### Option B: minikube (full-featured, supports add-ons)
+
+```bash
+brew install minikube
+minikube start --profile envoy-lab
+```
+
+#### Option C: k3d (k3s in Docker — very fast startup)
+
+```bash
+brew install k3d
+k3d cluster create envoy-lab
+```
+
+Verify the cluster is ready:
+
+```bash
+kubectl cluster-info
+kubectl get nodes
+```
+
+You should see one node in `Ready` status.
+
+### 2. Create the ConfigMap from the Envoy config
 
 ```bash
 kubectl create configmap envoy-config --from-file=envoy.yaml=envoy/envoy.yaml
 ```
 
-### 2. Apply the Deployment and Service
+Verify it was created:
+
+```bash
+kubectl get configmap envoy-config -o yaml
+```
+
+### 3. Apply the Deployment and Service
 
 ```bash
 kubectl apply -f k8s/deployment.yaml
 ```
 
-### 3. Deploy via ArgoCD
+Wait for the pods to be ready:
+
+```bash
+kubectl rollout status deployment/my-service
+```
+
+Check that both containers (app + envoy) are running in each pod:
+
+```bash
+kubectl get pods -l app=my-service
+```
+
+You should see `2/2` in the `READY` column.
+
+### 4. Port-forward and validate
+
+```bash
+# Forward local port 8080 to the Envoy ingress inside the cluster
+kubectl port-forward svc/my-service 8080:8080 &
+```
+
+Test manually:
+
+```bash
+# With header — should return x-journey-id in the response
+curl -v -H "x-journey-id: test-k8s-123" http://localhost:8080/
+
+# Without header — should succeed with no x-journey-id in the response
+curl -v http://localhost:8080/
+```
+
+Run the full validation suite:
+
+```bash
+./scripts/validate-header.sh http://localhost:8080
+```
+
+All 6 checks should pass.
+
+### 5. Check Envoy access logs
+
+The access log includes `journey_id` as a JSON field:
+
+```bash
+kubectl logs deployment/my-service -c envoy | jq '.journey_id'
+```
+
+### 6. (Optional) Deploy via ArgoCD
+
+```bash
+# Install ArgoCD
+kubectl create namespace argocd
+kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Wait for ArgoCD to be ready
+kubectl rollout status deployment/argocd-server -n argocd
+```
 
 Edit `k8s/argocd-application.yaml` to set your repository URL, then:
 
@@ -121,26 +217,24 @@ kubectl apply -f k8s/argocd-application.yaml
 
 ArgoCD will sync automatically with `prune` and `selfHeal` enabled.
 
-### 4. Validate in-cluster
+### 7. Validate from inside the cluster (optional)
 
 ```bash
-# Port-forward to the service
-kubectl port-forward svc/my-service 8080:8080 &
-
-# Run the validation script
-./scripts/validate-header.sh http://localhost:8080
-
-# Or test from inside the cluster with a debug pod
 kubectl run curl-test --rm -it --image=curlimages/curl -- \
   curl -v -H "x-journey-id: test-456" http://my-service.default.svc.cluster.local:8080/
 ```
 
-### 5. Check Envoy access logs
-
-The access log includes `journey_id` as a JSON field:
+### 8. Tear down the cluster
 
 ```bash
-kubectl logs deployment/my-service -c envoy | jq '.journey_id'
+# kind
+kind delete cluster --name envoy-lab
+
+# minikube
+minikube delete --profile envoy-lab
+
+# k3d
+k3d cluster delete envoy-lab
 ```
 
 ## How the Lua filter works
